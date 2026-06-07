@@ -81,6 +81,11 @@ type GetUpdatesFn = (params: {
 
 const LONG_POLL_TIMEOUT_SEC = 25
 const MAX_409_ATTEMPTS = 8
+// HIGH-1: 409 считаются в скользящем окне. Окно (120с) заведомо шире времени
+// накопления 8 конфликтов под линейным backoff (1+2+…+7 ≈ 28с), поэтому
+// реальный устойчивый 409 эскалирует в fatal как раньше, а единичные 409,
+// разнесённые во времени, не копятся ложно. Успех больше НЕ обнуляет окно.
+const CONFLICT_WINDOW_MS = 120_000
 const MAX_401_ATTEMPTS = 3
 const BACKOFF_CAP_MS = 15_000
 // Reconnect backoff for transient errors (network drops, 5xx, 429 without
@@ -422,6 +427,7 @@ export class TelegramPoller {
   private readonly deps: PollerDeps
   private readonly getUpdates: GetUpdatesFn
   private readonly sleepFn: (ms: number, signal: AbortSignal) => Promise<void>
+  private readonly nowFn: () => number
   private stopping = false
   private offset: number | undefined
   private readonly stopCtl = new AbortController()
@@ -434,11 +440,14 @@ export class TelegramPoller {
       // Test seam: replace the backoff sleep so retry-loop tests don't pay
       // real wall-clock time (1+2+…+7s adds 28s to the 409 fatal test).
       sleep?: (ms: number, signal: AbortSignal) => Promise<void>
+      // Test seam: injectable clock for the 409 sliding-window fail-safe.
+      now?: () => number
     },
   ) {
     this.deps = deps
     this.offset = readUpdateOffset(deps.statePaths)
     this.sleepFn = overrides?.sleep ?? sleep
+    this.nowFn = overrides?.now ?? Date.now
     // Default: real grammY API. Test seam: override.
     this.getUpdates = overrides?.getUpdates
       ?? ((params): Promise<Update[]> => {
@@ -581,7 +590,8 @@ export class TelegramPoller {
   private async loop(): Promise<void> {
     const { log } = this.deps
     let attempt = 0
-    let conflict401Counter = 0
+    // HIGH-1: таймстемпы недавних 409 (скользящее окно), а не скалярный счётчик.
+    let conflict409Times: number[] = []
     let unauthorizedCounter = 0
     // Track sequential 429s separately from `attempt` so the linear-backoff
     // fallback only kicks in when Telegram omits `retry_after`. Counter
@@ -602,9 +612,9 @@ export class TelegramPoller {
 
         const updates = await this.getUpdates(getUpdatesParams)
 
-        // Success — reset error counters.
+        // Success — reset transient counters. HIGH-1: НЕ трогаем conflict409Times —
+        // окно само истекает по времени; иначе флаппинг 409↔успех обходит fail-safe.
         attempt = 0
-        conflict401Counter = 0
         unauthorizedCounter = 0
         floodCounter = 0
 
@@ -659,22 +669,27 @@ export class TelegramPoller {
         attempt++
 
         if (cls.kind === 'conflict') {
-          conflict401Counter++
-          if (conflict401Counter >= MAX_409_ATTEMPTS) {
+          // HIGH-1: окно — отбрасываем конфликты старше CONFLICT_WINDOW_MS, добавляем текущий.
+          const nowMs = this.nowFn()
+          conflict409Times = conflict409Times.filter((t) => nowMs - t < CONFLICT_WINDOW_MS)
+          conflict409Times.push(nowMs)
+          const conflictCount = conflict409Times.length
+          if (conflictCount >= MAX_409_ATTEMPTS) {
             log.error('409 Conflict persists — another poller owns the token; giving up', {
-              attempts: conflict401Counter,
+              attempts: conflictCount,
+              window_ms: CONFLICT_WINDOW_MS,
             })
             // Throw so server.ts's start() wrapper triggers shutdown. Returning
             // would leave the MCP server alive with no active consumer.
             throw new PollerFatalError(
               'conflict',
-              `409 Conflict persisted across ${conflict401Counter} attempts: ${cls.message}`,
-              conflict401Counter,
+              `409 Conflict ${conflictCount}× within ${CONFLICT_WINDOW_MS}ms window: ${cls.message}`,
+              conflictCount,
             )
           }
           const delay = Math.min(1000 * attempt, BACKOFF_CAP_MS)
           log.warn('409 Conflict from getUpdates, backing off', {
-            attempt: conflict401Counter,
+            attempt: conflictCount,
             delay_ms: delay,
             description: cls.message,
           })

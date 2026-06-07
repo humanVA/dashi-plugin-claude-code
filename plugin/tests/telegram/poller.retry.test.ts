@@ -410,3 +410,106 @@ describe('TelegramPoller 429 handling (TASK-7 bug B)', () => {
     expect(sleepCalls.slice(0, 7)).toEqual([1_000, 2_000, 3_000, 4_000, 5_000, 6_000, 7_000])
   })
 })
+
+describe('TelegramPoller 409 fail-safe — sliding window (HIGH-1)', () => {
+  function conflict(): GrammyError {
+    return new GrammyError(
+      'Conflict',
+      { ok: false, error_code: 409, description: 'Conflict: another consumer' },
+      'getUpdates',
+      {},
+    )
+  }
+
+  // HIGH-1: ранее любой успешный getUpdates обнулял conflict-счётчик, поэтому
+  // флаппинг (409 → пустой успех → 409 …) НИКОГДА не доходил до fatal —
+  // fail-safe обходился, бот молча залипал в конфликте.
+  test('флаппинг 409↔успех всё равно эскалирует в fatal (в пределах окна)', async () => {
+    const { bot } = makeBotStub()
+    let calls = 0
+    let t = 1_000_000
+    const poller = new TelegramPoller(
+      {
+        bot,
+        config,
+        statePaths: paths,
+        log: createLogger('test'),
+        onUpdate: async () => undefined,
+      },
+      {
+        getUpdates: async () => {
+          calls++
+          // Нечётные вызовы — 409, чётные — пустой успех (он раньше ресетил счётчик).
+          if (calls % 2 === 1) throw conflict()
+          return [] as Update[]
+        },
+        sleep: async () => {
+          await new Promise((r) => setTimeout(r, 0))
+        },
+        // Время идёт по 1мс на вызов → все конфликты внутри 120с-окна.
+        now: () => {
+          t += 1
+          return t
+        },
+      },
+    )
+    const run = poller.start()
+    let caught: unknown
+    run.catch((e) => {
+      caught = e
+    })
+    await new Promise((r) => setTimeout(r, 60))
+    await poller.stop()
+    try {
+      await run
+    } catch (e) {
+      caught = e
+    }
+    expect((caught as Error)?.name).toBe('PollerFatalError')
+  })
+
+  // Обратная сторона: единичные 409, разнесённые шире окна, НЕ должны копиться
+  // в fatal (иначе один конфликт за час за сутки ложно убьёт поллер).
+  test('разреженные 409 шире окна НЕ триггерят fatal', async () => {
+    const { bot } = makeBotStub()
+    let calls = 0
+    let t = 1_000_000
+    const poller = new TelegramPoller(
+      {
+        bot,
+        config,
+        statePaths: paths,
+        log: createLogger('test'),
+        onUpdate: async () => undefined,
+      },
+      {
+        getUpdates: async () => {
+          calls++
+          throw conflict()
+        },
+        sleep: async () => {
+          await new Promise((r) => setTimeout(r, 0))
+        },
+        // Каждый конфликт на 200с позже предыдущего → окно (120с) всегда пустеет.
+        now: () => {
+          t += 200_000
+          return t
+        },
+      },
+    )
+    const run = poller.start()
+    let caught: unknown
+    run.catch((e) => {
+      caught = e
+    })
+    await new Promise((r) => setTimeout(r, 60))
+    await poller.stop()
+    try {
+      await run
+    } catch (e) {
+      caught = e
+    }
+    expect(caught).toBeUndefined()
+    expect(calls).toBeGreaterThanOrEqual(3)
+  })
+})
