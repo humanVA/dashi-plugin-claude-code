@@ -291,6 +291,13 @@ export const RuntimeEnvSchema = z.object({
   TELEGRAM_STATUS_INTERVAL_MS: z.coerce.number().int().positive().optional(),
   TELEGRAM_ALBUM_FLUSH_MS: z.coerce.number().int().positive().optional(),
   GROQ_API_KEY: z.string().optional(),
+  // Jarvis-specific secrets (sidecars: voice/nutrition). No public prefix
+  // pattern → fed into the redaction `extras` list so they're masked even
+  // when short. See server.ts logSecrets.
+  DEEPGRAM_API_KEY: z.string().optional(),
+  FATSECRET_CONSUMER_KEY: z.string().optional(),
+  FATSECRET_CONSUMER_SECRET: z.string().optional(),
+  OPENROUTER_API_KEY: z.string().optional(),
   TELEGRAM_WEBHOOK_HOST: z.string().optional(),
   TELEGRAM_WEBHOOK_PORT: z.coerce.number().int().min(0).optional(),
   TELEGRAM_WEBHOOK_TOKEN: z.string().optional(),

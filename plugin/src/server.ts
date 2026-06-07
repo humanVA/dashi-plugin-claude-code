@@ -273,6 +273,18 @@ if (env.GROQ_API_KEY) {
   logSecrets.push(env.GROQ_API_KEY)
   crashSecrets.push(env.GROQ_API_KEY)
 }
+// Jarvis sidecars' secrets — no public shape, so explicit redaction.
+for (const s of [
+  env.DEEPGRAM_API_KEY,
+  env.FATSECRET_CONSUMER_KEY,
+  env.FATSECRET_CONSUMER_SECRET,
+  env.OPENROUTER_API_KEY,
+]) {
+  if (s) {
+    logSecrets.push(s)
+    crashSecrets.push(s)
+  }
+}
 const log = createLogger('dashi-channel', { secrets: logSecrets })
 
 // Lock down the env file to owner-only after we've read it.

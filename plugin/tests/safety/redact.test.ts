@@ -393,4 +393,20 @@ describe('redactSecrets — HTML-neutral marker', () => {
     expect(out).toContain('[REDACTED]')
     expect(out).not.toContain('<redacted>')
   })
+
+  // Jarvis sidecar secrets (Deepgram/FatSecret) have no public prefix and may
+  // be short → only the `extras` path guarantees masking. server.ts wires them
+  // from env into logSecrets/apiSecrets. Here we verify the mechanism masks
+  // such values even when shorter than the generic ≥24-char rule.
+  test('masks short no-prefix Jarvis secrets (Deepgram/FatSecret) via extras', () => {
+    const deepgram = 'a1b2c3d4e5f6g7h8'           // 16 chars — generic rule won't catch
+    const fatsecretSecret = 'fs_secret_007'        // short, no public shape
+    const out = redactSecrets(
+      `dg=${deepgram} fs=${fatsecretSecret}`,
+      [deepgram, fatsecretSecret],
+    )
+    expect(out).not.toContain(deepgram)
+    expect(out).not.toContain(fatsecretSecret)
+    expect(out).toContain('[REDACTED]')
+  })
 })
